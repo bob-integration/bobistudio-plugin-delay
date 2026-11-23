@@ -1,7 +1,10 @@
 {
-  "version": "0.14.8",
-  "date": "2026-11-09",
+  "version": "0.14.9",
+  "date": "2026-11-23",
   "changes": {
+    "Témoin d'échéance (0.14.9)": [
+      "Chaque canal vidéo publie un témoin d'échéance ; :8080 donne le bloc commun `deadline` du pire canal. Une image d'entrée doit produire sa sortie au plus une période après avoir été écrite en amont ; une image perdue au-delà de l'anneau compte comme manquée. L'audio et un changement volontaire du délai ne sont pas mesurés. L'orchestrateur le relève : un delay Dédié n'est garanti que s'il n'a manqué aucune échéance en 24 h."
+    ],
     "Version minimale du cœur déclarée (0.14.8)": [
       "Le manifeste déclare `requires.core_min` = 0.9.14 : l'orchestrateur refuse de l'installer sur un cœur plus ancien et le dit. Valeur = le cœur avec lequel la version précédente a été faite. Rien ne change dans le conteneur : rien à redéployer."
     ],

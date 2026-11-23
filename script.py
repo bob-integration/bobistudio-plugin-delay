@@ -341,6 +341,9 @@ class MetricsHandler(BaseHTTPRequestHandler):
         # Avance des index émis sur la grille TAI (bobimxl.index_report, grid_ms en ms signées, positif =
         # futur) : seul témoin d'une sortie écrite dans le futur, la cadence restant parfaite.
         payload["index_ahead"] = bobimxl.index_report()
+        _dw = _dw_worst()
+        if _dw is not None:
+            payload["deadline"] = _dw                # cf. DEADLINE WITNESS
         body = json.dumps(payload).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -729,6 +732,38 @@ def _releve_nominal(idx, reader):
             meas["v"][idx]["nominal"] = round(n, 3)
 
 
+# DEADLINE WITNESS (P1, 2026-11-23): one per video channel (each runs in its own thread), TAI
+# clock. Each new input grain is due on the output one period after it was committed upstream
+# (Reader.last_write_time): later, the next input already waits. Grains lost past the ring
+# count as skipped. Audio and a deliberate D change (pause or drop) are not measured.
+_DW_OK = hasattr(bobimxl, "DeadlineWitness")
+_DW_CH = [None] * N_CHANNELS        # per channel: (witness, period_ns) or None
+
+
+def _dw_for(idx, reader):
+    """Witness of channel idx, created at the input's declared cadence; None if unknown."""
+    if not _DW_OK:
+        return None
+    if _DW_CH[idx] is None:
+        try:
+            f = reader.format()
+            p_ns = int(1e9 * f["fps_den"] / max(1, f["fps_num"])) if f else 0
+        except Exception:
+            p_ns = 0
+        if p_ns <= 0:
+            return None
+        _DW_CH[idx] = (bobimxl.DeadlineWitness(p_ns / 1e9), p_ns)
+    return _DW_CH[idx]
+
+
+def _dw_worst():
+    """The block of the worst channel (most misses, then latest), None without any witness."""
+    reps = [c[0].report() for c in list(_DW_CH) if c is not None]
+    if not reps:
+        return None
+    return max(reps, key=lambda r: (r["missed"], r["late_max_ms"] if r["late_max_ms"] is not None else -1e9))
+
+
 def _worker_video(idx):
     """Retard VIDÉO sur MXL : lit le flux d'entrée (Reader), rattrape sans drop via get(index)
     pour un retard exact, et ré-émet décalé de D images via un Writer. Audio = _worker (legacy).
@@ -757,6 +792,7 @@ def _worker_video(idx):
             try: reader and reader.close()
             except Exception: pass
             reader = None; buf.clear(); last_in_idx = -1; in_name = wanted
+            _DW_CH[idx] = None                                # other source, other cadence
             with meas_lock: meas["v"][idx]["nominal"] = 0.0   # autre source = autre intention
         if wanted and reader is None:
             try:
@@ -876,6 +912,11 @@ def _worker_video(idx):
                     time.sleep(0.002); continue
                 out_idx += 1; fps_n += 1; emitted = 1
                 ts_in = reader.last_write_time()
+                _dw = _dw_for(idx, reader)
+                if _dw is not None:
+                    if last_in_idx >= 0 and gidx > last_in_idx + 1:
+                        _dw[0].skipped(gidx - last_in_idx - 1)   # head grains never followed
+                    _dw[0].done(ts_in + _dw[1])
                 with meas_lock:
                     if prev_ts and ts_in > prev_ts and last_in_idx >= 0:
                         meas["v"][idx]["period"].push(
@@ -892,6 +933,7 @@ def _worker_video(idx):
                 # DÉJÀ COMPLET (aucune attente par bande n'a de sens) → rattrapage tamponné
                 # IDENTIQUE à l'historique, mais émission RE-TRANCHÉE (_emit_frame_sliced).
                 cur_idx = head - 1     # dernier grain COMPLET garanti (la tête peut être partielle)
+                _dw_due = []           # input commit instants (TAI) of this pass, cf. DEADLINE WITNESS
                 if cur_idx > 0 and cur_idx > last_in_idx:
                     ts_in = reader.last_write_time()
                     advance = (cur_idx - last_in_idx) if last_in_idx >= 0 else 1
@@ -899,10 +941,14 @@ def _worker_video(idx):
                     est_ms = pv if (pv and pv > 0) else 40.0
                     start = (last_in_idx + 1) if last_in_idx >= 0 else cur_idx
                     if cur_idx - start + 1 > V_RING_SIZE:  # bornage à l'historique du flux
+                        _dw = _dw_for(idx, reader)
+                        if _dw is not None:
+                            _dw[0].skipped(cur_idx - V_RING_SIZE + 1 - start)
                         start = cur_idx - V_RING_SIZE + 1
                     for fi in range(start, cur_idx + 1):
                         got = reader.get(fi, 20_000_000)   # rattrapage sans drop
                         ts_est = ts_in - int((cur_idx - fi) * est_ms * 1e6)
+                        _dw_due.append(ts_est)
                         if got is None:
                             # Grain hors historique, OU bouche-trou amont écarté par bobimxl
                             # (MXL_GRAIN_FLAG_INVALID). RÉPÉTER la dernière image au lieu de sauter :
@@ -934,6 +980,12 @@ def _worker_video(idx):
                     with meas_lock:
                         meas["v"][idx]["ms"].push((bobimxl.now_tai() - ts_orig) / 1e6)
                         meas["v"][idx]["realized"] = len(buf)
+                # One output per new input, in order; an input that emitted nothing (D raised)
+                # is a deliberate pause, not measured.
+                _dw = _dw_for(idx, reader) if _dw_due and emitted else None
+                if _dw is not None:
+                    for _due in _dw_due[:emitted]:
+                        _dw[0].done(_due + _dw[1])
             now = time.time()
             if now - fps_t0 >= 1.0:
                 _releve_nominal(idx, reader)
@@ -948,6 +1000,7 @@ def _worker_video(idx):
             time.sleep(POLL_V); continue
         cur_idx = head - 1     # head = grain EN COURS d'écriture → dernier COMMITÉ = head-1
         ts_in = reader.last_write_time()
+        _dw_due = []           # input commit instants (TAI) of this pass, cf. DEADLINE WITNESS
         if cur_idx < last_in_idx:                 # producteur recréé
             buf.clear(); last_in_idx = -1
         if cur_idx > 0 and cur_idx != last_in_idx:
@@ -956,10 +1009,14 @@ def _worker_video(idx):
             est_ms = pv if (pv and pv > 0) else 40.0
             start = (last_in_idx + 1) if last_in_idx >= 0 else cur_idx
             if cur_idx - start + 1 > V_RING_SIZE:  # bornage à l'historique du flux
+                _dw = _dw_for(idx, reader)
+                if _dw is not None:
+                    _dw[0].skipped(cur_idx - V_RING_SIZE + 1 - start)
                 start = cur_idx - V_RING_SIZE + 1
             for fi in range(start, cur_idx + 1):
                 got = reader.get(fi, 20_000_000)   # rattrapage sans drop (grain fi précis)
                 ts_est = ts_in - int((cur_idx - fi) * est_ms * 1e6)
+                _dw_due.append(ts_est)
                 if got is None:
                     # Grain hors historique, OU bouche-trou amont écarté par bobimxl
                     # (MXL_GRAIN_FLAG_INVALID). RÉPÉTER la dernière image au lieu de sauter :
@@ -995,6 +1052,7 @@ def _worker_video(idx):
             # forcément. L'abandon est plus honnête, il n'est pas gratuit : baisser un délai de
             # 6 images à 0 coûte quelques images, visibles au compteur. Cf.
             # tests/verif_delay_estampillage.py.
+            _dw_n = 0
             while writer is not None and len(buf) > D:
                 data, ts_orig, in_idx = buf.popleft()
                 try:
@@ -1005,10 +1063,14 @@ def _worker_video(idx):
                     try: writer.close()
                     except Exception: pass
                     writer = None; break
-                out_idx += 1; fps_n += 1
+                out_idx += 1; fps_n += 1; _dw_n += 1
                 with meas_lock:
                     meas["v"][idx]["ms"].push((bobimxl.now_tai() - ts_orig) / 1e6)
                     meas["v"][idx]["realized"] = len(buf)
+            _dw = _dw_for(idx, reader) if _dw_due and _dw_n else None
+            if _dw is not None:                       # cf. the slice branch above
+                for _due in _dw_due[:_dw_n]:
+                    _dw[0].done(_due + _dw[1])
         now = time.time()
         if now - fps_t0 >= 1.0:
             _releve_nominal(idx, reader)
